@@ -1,0 +1,6 @@
+pandas
+numpy
+requests
+delta-rest-client
+python-dotenv
+pytest>=8.0
