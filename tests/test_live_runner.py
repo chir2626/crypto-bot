@@ -4,7 +4,7 @@ import pytest
 
 from live_runner import (
     _resolution_seconds,
-    fetch_recent_closes,
+    fetch_recent_candles,
     net_position_contracts,
 )
 
@@ -20,21 +20,21 @@ def test_resolution_seconds_invalid() -> None:
         _resolution_seconds("xs")
 
 
-def test_fetch_recent_closes_sorts_and_truncates() -> None:
+def test_fetch_recent_candles_sorts_and_truncates() -> None:
     calls: dict = {}
 
     class FakeClient:
         def get_candles(self, symbol: str, resolution: str, start: int, end: int):
             calls["symbol"] = symbol
             return [
-                {"time": 100, "close": 3.0},
-                {"time": 50, "close": 1.0},
-                {"time": 75, "close": 2.0},
+                {"time": 100, "open": 3.0, "high": 3.1, "low": 2.9, "close": 3.0, "volume": 10},
+                {"time": 50, "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.0, "volume": 11},
+                {"time": 75, "open": 2.0, "high": 2.1, "low": 1.9, "close": 2.0, "volume": 12},
             ]
 
     fc = FakeClient()
-    closes = fetch_recent_closes(fc, "BTCUSDT", "5m", lookback_bars=2)
-    assert closes == [2.0, 3.0]
+    candles = fetch_recent_candles(fc, "BTCUSDT", "5m", lookback_bars=2)
+    assert [c.close for c in candles] == [2.0, 3.0]
     assert calls["symbol"] == "BTCUSDT"
 
 

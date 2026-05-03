@@ -21,9 +21,51 @@ from brokers.delta_exchange import (
     resolve_perpetual_for_asset,
 )
 from delta_rest_client import DeltaRestClient
+from risk.risk_manager import RiskManager
 
 DEFAULT_TESTNET_GLOBAL_URL = "https://testnet-api.delta.exchange"
 DEFAULT_TESTNET_INDIA_URL = "https://cdn-ind.testnet.deltaex.org"
+
+
+def _net_position_contracts(position_payload: object, product_id: int) -> int:
+    if position_payload is None:
+        return 0
+    if isinstance(position_payload, dict):
+        rows = [position_payload]
+    elif isinstance(position_payload, list):
+        rows = position_payload
+    else:
+        return 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if int(row.get("product_id", -1)) != product_id:
+            continue
+        size = row.get("size")
+        if size is None:
+            return 0
+        return int(size)
+    return 0
+
+
+def _find_balance(wallets_payload: object, symbols: tuple[str, ...]) -> float:
+    if not isinstance(wallets_payload, list):
+        return 0.0
+    want = set(symbols)
+    for row in wallets_payload:
+        if not isinstance(row, dict):
+            continue
+        asset = row.get("asset")
+        sym = asset.get("symbol") if isinstance(asset, dict) else None
+        if sym in want:
+            raw = row.get("available_balance")
+            if raw is None:
+                raw = row.get("balance")
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
 
 
 def print_auth_failure_help(base_url: str, response_text: str | None) -> None:
@@ -72,8 +114,26 @@ def main() -> None:
     parser.add_argument(
         "--size",
         type=int,
-        default=1,
-        help="Order size in contracts (integer; smallest unit depends on contract_value)",
+        default=0,
+        help="Manual size in contracts. 0 means auto risk-based sizing (default).",
+    )
+    parser.add_argument(
+        "--risk-per-trade-pct",
+        type=float,
+        default=float(os.environ.get("RISK_PER_TRADE_PCT", "0.01")),
+        help="Risk fraction of available balance per trade (used when --size=0).",
+    )
+    parser.add_argument(
+        "--stop-loss-pct",
+        type=float,
+        default=float(os.environ.get("STOP_LOSS_PCT", "0.02")),
+        help="Attached stop-loss percentage (e.g. 0.02 = 2%%)",
+    )
+    parser.add_argument(
+        "--take-profit-pct",
+        type=float,
+        default=float(os.environ.get("TAKE_PROFIT_PCT", "0.03")),
+        help="Attached target percentage (e.g. 0.03 = 3%%)",
     )
     parser.add_argument(
         "--dry-run",
@@ -121,7 +181,11 @@ def main() -> None:
         print("Dry run — no order sent.")
         print(f"  base_url={base_url}")
         print(f"  symbol={symbol} product_id={product_id}")
-        print(f"  would place MARKET {args.side} size={args.size}")
+        size_msg = str(args.size) if args.size > 0 else f"auto(risk={args.risk_per_trade_pct:.2%})"
+        print(
+            f"  would place MARKET {args.side} size={size_msg} "
+            f"with attached stop {args.stop_loss_pct:.2%} and target {args.take_profit_pct:.2%}"
+        )
         return
 
     if not api_key or not api_secret:
@@ -154,11 +218,72 @@ def main() -> None:
 
     execution = DeltaExecutionClient(base_url, api_key, api_secret)
     try:
+        if args.stop_loss_pct <= 0:
+            print("--stop-loss-pct must be > 0.", file=sys.stderr)
+            sys.exit(1)
+        if args.take_profit_pct <= 0:
+            print("--take-profit-pct must be > 0.", file=sys.stderr)
+            sys.exit(1)
+        pos = auth_client.get_position(product_id)
+        held = _net_position_contracts(pos, product_id)
+        ticker = public.get_ticker(symbol)
+        mark = float(ticker.get("mark_price") or ticker.get("close") or ticker.get("spot_price"))
+        stop_price = mark * (1.0 - args.stop_loss_pct) if args.side == "buy" else mark * (1.0 + args.stop_loss_pct)
+        take_profit_price = mark * (1.0 + args.take_profit_pct) if args.side == "buy" else mark * (1.0 - args.take_profit_pct)
+        product = public.get_product(product_id)
+        contract_value = float(product.get("contract_value") or 1.0)
+
+        if args.size > 0:
+            entry_size = int(args.size)
+        else:
+            wallets = auth_client.get_all_wallet_balances()
+            balance = _find_balance(wallets, ("USDT", "USD", "INR"))
+            risk = RiskManager(max_position_size=max(0.0, args.risk_per_trade_pct))
+            adaptive = risk.get_contract_size_by_risk(
+                balance=balance,
+                entry_price=mark,
+                stop_price=stop_price,
+                contract_value=contract_value,
+            )
+            entry_size = max(1, int(adaptive))
+
+        if args.side == "buy" and held > 0:
+            br = execution.upsert_position_stop_loss(
+                product_id, stop_loss_price=stop_price, take_profit_price=take_profit_price
+            )
+            print(
+                f"Already long (held={held}). Updated bracket SL={stop_price} TP={take_profit_price} response={br}"
+            )
+            return
+        if args.side == "sell" and held < 0:
+            br = execution.upsert_position_stop_loss(
+                product_id, stop_loss_price=stop_price, take_profit_price=take_profit_price
+            )
+            print(
+                f"Already short (held={held}). Updated bracket SL={stop_price} TP={take_profit_price} response={br}"
+            )
+            return
+
+        if args.side == "buy" and held < 0:
+            close_size = abs(held)
+            close_resp = execution.place_market_order(
+                product_id, "buy", close_size, reduce_only=True
+            )
+            print(f"Closed short before new buy entry: size={close_size} response={close_resp}")
+        elif args.side == "sell" and held > 0:
+            close_size = held
+            close_resp = execution.place_market_order(
+                product_id, "sell", close_size, reduce_only=True
+            )
+            print(f"Closed long before new sell entry: size={close_size} response={close_resp}")
+
         result = execution.place_market_order(
             product_id,
             args.side,
-            args.size,
+            entry_size,
             reduce_only=False,
+            bracket_stop_loss_price=stop_price,
+            bracket_take_profit_price=take_profit_price,
         )
     except requests.HTTPError as e:
         body = e.response.text if e.response is not None else None
@@ -172,6 +297,10 @@ def main() -> None:
 
     print("Order submitted.")
     print(f"  symbol={symbol} product_id={product_id}")
+    print(f"  size={entry_size} contracts")
+    if stop_price is not None:
+        print(f"  attached_stop_loss_price={stop_price}")
+        print(f"  attached_take_profit_price={take_profit_price}")
     print(f"  response={result}")
 
 

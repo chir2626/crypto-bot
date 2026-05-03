@@ -7,12 +7,13 @@ class MovingAverageStrategy(Strategy):
         self.short_window = short_window
         self.long_window = long_window
 
-    def generate_signal(self, index, data):
+    def generate_signal(self, index, candles):
         if index < self.long_window:
             return "HOLD"
 
-        short_ma = pd.Series(data[:index]).rolling(self.short_window).mean().iloc[-1]
-        long_ma = pd.Series(data[:index]).rolling(self.long_window).mean().iloc[-1]
+        closes = [c.close for c in candles]
+        short_ma = pd.Series(closes[:index]).rolling(self.short_window).mean().iloc[-1]
+        long_ma = pd.Series(closes[:index]).rolling(self.long_window).mean().iloc[-1]
 
         if short_ma > long_ma:
             return "BUY"

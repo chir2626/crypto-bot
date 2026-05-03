@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Poll Delta for candles, run the moving-average strategy, optionally place orders on testnet/live.
+Poll Delta for candles, run the configured strategy, optionally place orders on testnet/live.
 
 Set ARM_LIVE=0 to log signals only (no orders). ARM_LIVE=1 sends real API orders — use testnet first.
 
@@ -18,8 +18,10 @@ import requests
 from dotenv import load_dotenv
 
 from brokers.delta_exchange import DeltaExecutionClient, resolve_perpetual_for_asset
+from data.models import Candle
 from delta_rest_client import DeltaRestClient
-from strategy.moving_average import MovingAverageStrategy
+from risk.risk_manager import RiskManager
+from strategy.factory import build_strategy
 
 DEFAULT_BASE_URL = "https://testnet-api.delta.exchange"
 
@@ -37,13 +39,13 @@ def _resolution_seconds(resolution: str) -> int:
     raise ValueError(f"Unsupported resolution {resolution!r}; use e.g. 5m, 1h")
 
 
-def fetch_recent_closes(
+def fetch_recent_candles(
     client: DeltaRestClient,
     symbol: str,
     resolution: str,
     lookback_bars: int,
-) -> list[float]:
-    """Fetch historical candles and return close prices oldest → newest."""
+) -> list[Candle]:
+    """Fetch historical candles and return candles oldest -> newest."""
     end = int(time.time())
     span = lookback_bars + 5
     start = end - span * _resolution_seconds(resolution)
@@ -51,8 +53,18 @@ def fetch_recent_closes(
     if not raw:
         raise RuntimeError("No candles returned; check symbol and resolution.")
     bars = sorted(raw, key=lambda x: int(x["time"]))
-    closes = [float(b["close"]) for b in bars]
-    return closes[-lookback_bars:] if len(closes) >= lookback_bars else closes
+    candles = [
+        Candle(
+            timestamp=int(b["time"]),
+            open=float(b["open"]),
+            high=float(b["high"]),
+            low=float(b["low"]),
+            close=float(b["close"]),
+            volume=float(b["volume"]),
+        )
+        for b in bars
+    ]
+    return candles[-lookback_bars:] if len(candles) >= lookback_bars else candles
 
 
 def net_position_contracts(position_payload: object, product_id: int) -> int:
@@ -77,6 +89,26 @@ def net_position_contracts(position_payload: object, product_id: int) -> int:
     return 0
 
 
+def _find_balance(wallets_payload: object, symbols: tuple[str, ...]) -> float:
+    if not isinstance(wallets_payload, list):
+        return 0.0
+    want = set(symbols)
+    for row in wallets_payload:
+        if not isinstance(row, dict):
+            continue
+        asset = row.get("asset")
+        sym = asset.get("symbol") if isinstance(asset, dict) else None
+        if sym in want:
+            raw = row.get("available_balance")
+            if raw is None:
+                raw = row.get("balance")
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
+
+
 def run_loop(
     *,
     arm_live: bool,
@@ -86,7 +118,14 @@ def run_loop(
     lookback_bars: int,
     short_window: int,
     long_window: int,
+    strategy_name: str,
+    rsi_period: int,
+    rsi_oversold: float,
+    rsi_overbought: float,
     order_contracts: int,
+    stop_loss_pct: float,
+    take_profit_pct: float,
+    risk_per_trade_pct: float,
 ) -> None:
     base_url = os.environ.get("DELTA_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
     api_key = os.environ["DELTA_API_KEY"].strip()
@@ -97,8 +136,18 @@ def run_loop(
 
     auth = DeltaRestClient(base_url, api_key, api_secret)
     execution = DeltaExecutionClient(base_url, api_key, api_secret)
+    product = public.get_product(product_id)
+    contract_value = float(product.get("contract_value") or 1.0)
 
-    strategy = MovingAverageStrategy(short_window=short_window, long_window=long_window)
+    strategy = build_strategy(
+        strategy_name,
+        ma_short=short_window,
+        ma_long=long_window,
+        rsi_period=rsi_period,
+        rsi_oversold=rsi_oversold,
+        rsi_overbought=rsi_overbought,
+    )
+    risk = RiskManager(max_position_size=max(0.0, risk_per_trade_pct))
 
     prev_signal: str | None = None
     LOG.info(
@@ -113,39 +162,139 @@ def run_loop(
 
     while True:
         try:
-            closes = fetch_recent_closes(auth, symbol, resolution, lookback_bars)
-            if len(closes) < long_window + 1:
-                LOG.warning("Not enough bars (%s); waiting.", len(closes))
+            candles = fetch_recent_candles(auth, symbol, resolution, lookback_bars)
+            if len(candles) < 5:
+                LOG.warning("Not enough bars (%s); waiting.", len(candles))
                 time.sleep(poll_interval_sec)
                 continue
 
-            idx = len(closes) - 1
-            signal = strategy.generate_signal(idx, closes)
-            mark = closes[idx]
+            idx = len(candles) - 1
+            signal = strategy.generate_signal(idx, candles)
+            mark = candles[idx].close
 
-            LOG.info("signal=%s mark=%.4f bars=%d", signal, mark, len(closes))
+            LOG.info("signal=%s mark=%.4f bars=%d", signal, mark, len(candles))
 
             if signal != prev_signal and signal in ("BUY", "SELL") and arm_live:
+                if stop_loss_pct <= 0:
+                    LOG.error("STOP_LOSS_PCT must be > 0 for live entry orders; skipping signal trade")
+                    prev_signal = signal
+                    time.sleep(poll_interval_sec)
+                    continue
+                if take_profit_pct <= 0:
+                    LOG.error("TAKE_PROFIT_PCT must be > 0 for live entry orders; skipping signal trade")
+                    prev_signal = signal
+                    time.sleep(poll_interval_sec)
+                    continue
+
+                pos = auth.get_position(product_id)
+                held = net_position_contracts(pos, product_id)
+
                 if signal == "BUY":
-                    size = max(1, order_contracts)
-                    out = execution.place_market_order(product_id, "buy", size, reduce_only=False)
-                    LOG.info("BUY market size=%s response=%s", size, out)
-                else:
-                    pos = auth.get_position(product_id)
-                    held = net_position_contracts(pos, product_id)
+                    if held < 0:
+                        close_size = abs(held)
+                        out = execution.place_market_order(
+                            product_id,
+                            "buy",
+                            close_size,
+                            reduce_only=True,
+                        )
+                        LOG.info("BUY signal: closed short size=%s response=%s", close_size, out)
+                    elif held > 0:
+                        stop_price = mark * (1.0 - stop_loss_pct)
+                        tp_price = mark * (1.0 + take_profit_pct)
+                        br = execution.upsert_position_stop_loss(
+                            product_id, stop_loss_price=stop_price, take_profit_price=tp_price
+                        )
+                        LOG.info(
+                            "BUY signal: already long (held=%s), updated bracket SL=%.4f TP=%.4f response=%s",
+                            held,
+                            stop_price,
+                            tp_price,
+                            br,
+                        )
+                        prev_signal = signal
+                        time.sleep(poll_interval_sec)
+                        continue
+
+                    stop_price = mark * (1.0 - stop_loss_pct)
+                    tp_price = mark * (1.0 + take_profit_pct)
+                    wallets = auth.get_all_wallet_balances()
+                    balance = _find_balance(wallets, ("USDT", "USD", "INR"))
+                    adaptive = risk.get_contract_size_by_risk(
+                        balance=balance,
+                        entry_price=mark,
+                        stop_price=stop_price,
+                        contract_value=contract_value,
+                    )
+                    size = max(1, min(order_contracts, int(adaptive)))
+                    out = execution.place_market_order(
+                        product_id,
+                        "buy",
+                        size,
+                        reduce_only=False,
+                        bracket_stop_loss_price=stop_price,
+                        bracket_take_profit_price=tp_price,
+                    )
+                    LOG.info(
+                        "BUY entry size=%s response=%s (attached SL=%.4f TP=%.4f)",
+                        size,
+                        out,
+                        stop_price,
+                        tp_price,
+                    )
+                else:  # SELL
                     if held > 0:
-                        sell_size = min(held, order_contracts)
+                        close_size = held
                         out = execution.place_market_order(
                             product_id,
                             "sell",
-                            sell_size,
+                            close_size,
                             reduce_only=True,
                         )
-                        LOG.info("SELL reduce_only size=%s response=%s", sell_size, out)
+                        LOG.info("SELL signal: closed long size=%s response=%s", close_size, out)
                     elif held < 0:
-                        LOG.info("SELL signal but net short — MVP skips (close shorts manually if needed)")
-                    else:
-                        LOG.info("SELL skipped — flat position")
+                        stop_price = mark * (1.0 + stop_loss_pct)
+                        tp_price = mark * (1.0 - take_profit_pct)
+                        br = execution.upsert_position_stop_loss(
+                            product_id, stop_loss_price=stop_price, take_profit_price=tp_price
+                        )
+                        LOG.info(
+                            "SELL signal: already short (held=%s), updated bracket SL=%.4f TP=%.4f response=%s",
+                            held,
+                            stop_price,
+                            tp_price,
+                            br,
+                        )
+                        prev_signal = signal
+                        time.sleep(poll_interval_sec)
+                        continue
+
+                    stop_price = mark * (1.0 + stop_loss_pct)
+                    tp_price = mark * (1.0 - take_profit_pct)
+                    wallets = auth.get_all_wallet_balances()
+                    balance = _find_balance(wallets, ("USDT", "USD", "INR"))
+                    adaptive = risk.get_contract_size_by_risk(
+                        balance=balance,
+                        entry_price=mark,
+                        stop_price=stop_price,
+                        contract_value=contract_value,
+                    )
+                    size = max(1, min(order_contracts, int(adaptive)))
+                    out = execution.place_market_order(
+                        product_id,
+                        "sell",
+                        size,
+                        reduce_only=False,
+                        bracket_stop_loss_price=stop_price,
+                        bracket_take_profit_price=tp_price,
+                    )
+                    LOG.info(
+                        "SELL entry size=%s response=%s (attached SL=%.4f TP=%.4f)",
+                        size,
+                        out,
+                        stop_price,
+                        tp_price,
+                    )
 
             prev_signal = signal
 
@@ -166,7 +315,7 @@ def main() -> None:
         datefmt="%Y-%m-%dT%H:%M:%S",
     )
 
-    parser = argparse.ArgumentParser(description="Delta MA strategy live loop (REST polling).")
+    parser = argparse.ArgumentParser(description="Delta strategy live loop (REST polling).")
     parser.add_argument("--asset", default=os.environ.get("ASSET", "btc"), choices=("btc", "eth"))
     parser.add_argument(
         "--poll-interval",
@@ -187,11 +336,41 @@ def main() -> None:
     )
     parser.add_argument("--short", type=int, default=int(os.environ.get("SHORT_MA", "5")))
     parser.add_argument("--long", type=int, default=int(os.environ.get("LONG_MA", "20")))
+    parser.add_argument("--strategy", default=os.environ.get("STRATEGY_NAME", "ma"), help="ma or rsi")
+    parser.add_argument("--rsi-period", type=int, default=int(os.environ.get("RSI_PERIOD", "14")))
+    parser.add_argument(
+        "--rsi-oversold",
+        type=float,
+        default=float(os.environ.get("RSI_OVERSOLD", "30")),
+    )
+    parser.add_argument(
+        "--rsi-overbought",
+        type=float,
+        default=float(os.environ.get("RSI_OVERBOUGHT", "70")),
+    )
     parser.add_argument(
         "--order-contracts",
         type=int,
         default=int(os.environ.get("ORDER_SIZE_CONTRACTS", "1")),
-        help="Contracts per BUY; SELL size is min(held, this)",
+        help="Max contracts cap per entry; actual size is risk-based",
+    )
+    parser.add_argument(
+        "--risk-per-trade-pct",
+        type=float,
+        default=float(os.environ.get("RISK_PER_TRADE_PCT", "0.01")),
+        help="Risk fraction of available balance per trade (e.g. 0.01 = 1%%)",
+    )
+    parser.add_argument(
+        "--stop-loss-pct",
+        type=float,
+        default=float(os.environ.get("STOP_LOSS_PCT", "0.02")),
+        help="Fractional stop loss from entry (e.g. 0.02 = 2%%); set 0 to disable",
+    )
+    parser.add_argument(
+        "--take-profit-pct",
+        type=float,
+        default=float(os.environ.get("TAKE_PROFIT_PCT", "0.03")),
+        help="Fractional take profit from entry (e.g. 0.03 = 3%%); set 0 to disable",
     )
     args = parser.parse_args()
 
@@ -199,6 +378,13 @@ def main() -> None:
 
     if not os.environ.get("DELTA_API_KEY") or not os.environ.get("DELTA_API_SECRET"):
         print("Set DELTA_API_KEY and DELTA_API_SECRET in .env", file=sys.stderr)
+        sys.exit(1)
+
+    if arm and (args.stop_loss_pct <= 0 or args.take_profit_pct <= 0):
+        print(
+            "When ARM_LIVE=1, both --stop-loss-pct and --take-profit-pct must be > 0.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     if arm:
@@ -214,7 +400,14 @@ def main() -> None:
         lookback_bars=args.lookback,
         short_window=args.short,
         long_window=args.long,
+        strategy_name=args.strategy,
+        rsi_period=args.rsi_period,
+        rsi_oversold=args.rsi_oversold,
+        rsi_overbought=args.rsi_overbought,
         order_contracts=args.order_contracts,
+        stop_loss_pct=max(0.0, args.stop_loss_pct),
+        take_profit_pct=max(0.0, args.take_profit_pct),
+        risk_per_trade_pct=max(0.0, args.risk_per_trade_pct),
     )
 
 
