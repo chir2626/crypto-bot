@@ -19,7 +19,7 @@ import requests
 from dotenv import load_dotenv
 
 from brokers.delta_exchange import DeltaExecutionClient, resolve_perpetual_for_asset
-from config.settings import apply_env_defaults
+from config.settings import apply_env_defaults, load_strategy_config
 from data.models import Candle
 from delta_rest_client import DeltaRestClient
 from risk.risk_manager import RiskManager
@@ -116,14 +116,8 @@ def run_loop(
     poll_interval_sec: float,
     resolution: str,
     lookback_bars: int,
-    short_window: int,
-    long_window: int,
     strategy_name: str,
-    rsi_period: int,
-    rsi_ema_period: int,
-    rsi_buy_threshold: float,
-    rsi_sell_threshold: float,
-    rsi_cooldown: int,
+    strategy_params: dict,
     order_contracts: int,
     stop_loss_pct: float,
     take_profit_pct: float,
@@ -141,27 +135,19 @@ def run_loop(
     product = public.get_product(product_id)
     contract_value = float(product.get("contract_value") or 1.0)
 
-    strategy = build_strategy(
-        strategy_name,
-        ma_short=short_window,
-        ma_long=long_window,
-        rsi_period=rsi_period,
-        rsi_ema_period=rsi_ema_period,
-        rsi_buy_threshold=rsi_buy_threshold,
-        rsi_sell_threshold=rsi_sell_threshold,
-        rsi_cooldown=rsi_cooldown,
-    )
+    strategy = build_strategy(strategy_name, strategy_params)
     risk = RiskManager(max_position_size=max(0.0, risk_per_trade_pct))
 
     prev_signal: str | None = None
     LOG.info(
-        "Starting loop asset=%s symbol=%s product_id=%s arm_live=%s poll=%ss res=%s",
+        "Starting loop asset=%s symbol=%s product_id=%s arm_live=%s poll=%ss res=%s strategy=%s",
         asset,
         symbol,
         product_id,
         arm_live,
         poll_interval_sec,
         resolution,
+        strategy_name,
     )
 
     while True:
@@ -321,94 +307,38 @@ def main() -> None:
     )
 
     parser = argparse.ArgumentParser(description="Delta strategy live loop (REST polling).")
+    parser.add_argument("--strategy", default=os.environ["STRATEGY_NAME"], help="ma or rsi")
     parser.add_argument("--asset", default=os.environ["ASSET"], choices=("btc", "eth"))
     parser.add_argument(
         "--poll-interval",
         type=float,
         default=float(os.environ["POLL_INTERVAL_SEC"]),
-        help="Seconds between iterations (default 300)",
     )
-    parser.add_argument(
-        "--resolution",
-        default=os.environ["CANDLE_RESOLUTION"],
-        help="Delta candle resolution e.g. 1m, 5m, 1h",
-    )
-    parser.add_argument(
-        "--lookback",
-        type=int,
-        default=int(os.environ["LOOKBACK_BARS"]),
-        help="Number of candles to fetch",
-    )
-    parser.add_argument("--short", type=int, default=int(os.environ["MA_SHORT"]))
-    parser.add_argument("--long", type=int, default=int(os.environ["MA_LONG"]))
-    parser.add_argument("--strategy", default=os.environ["STRATEGY_NAME"], help="ma or rsi")
-    parser.add_argument("--rsi-period", type=int, default=int(os.environ["RSI_PERIOD"]))
-    parser.add_argument(
-        "--rsi-ema-period",
-        type=int,
-        default=int(os.environ["RSI_EMA_PERIOD"]),
-    )
-    parser.add_argument(
-        "--rsi-buy-threshold",
-        type=float,
-        default=float(os.environ["RSI_BUY_THRESHOLD"]),
-    )
-    parser.add_argument(
-        "--rsi-sell-threshold",
-        type=float,
-        default=float(os.environ["RSI_SELL_THRESHOLD"]),
-    )
-    parser.add_argument("--rsi-cooldown", type=int, default=int(os.environ["RSI_COOLDOWN"]))
-    parser.add_argument(
-        "--order-contracts",
-        type=int,
-        default=int(os.environ["ORDER_SIZE_CONTRACTS"]),
-        help="Max contracts cap per entry; actual size is risk-based",
-    )
-    parser.add_argument(
-        "--risk-per-trade-pct",
-        type=float,
-        default=float(os.environ["RISK_PER_TRADE_PCT"]),
-        help="Risk fraction of available balance per trade (e.g. 0.01 = 1%%)",
-    )
-    parser.add_argument(
-        "--stop-loss-pct",
-        type=float,
-        default=float(os.environ["STOP_LOSS_PCT"]),
-        help="Fractional stop loss from entry (e.g. 0.02 = 2%%); set 0 to disable",
-    )
-    parser.add_argument(
-        "--take-profit-pct",
-        type=float,
-        default=float(os.environ["TAKE_PROFIT_PCT"]),
-        help="Fractional take profit from entry (e.g. 0.03 = 3%%); set 0 to disable",
-    )
-    parser.add_argument(
-        "--show-config",
-        action="store_true",
-        help="Print effective config (env defaults + CLI overrides) before loop start",
-    )
+    parser.add_argument("--resolution", default=os.environ["CANDLE_RESOLUTION"])
+    parser.add_argument("--lookback", type=int, default=int(os.environ["LOOKBACK_BARS"]))
+    parser.add_argument("--risk-per-trade-pct", type=float, default=float(os.environ["RISK_PER_TRADE_PCT"]))
+    parser.add_argument("--show-config", action="store_true")
     args = parser.parse_args()
 
     arm = os.environ["ARM_LIVE"].strip().lower() in ("1", "true", "yes")
+    strat_cfg = load_strategy_config(args.strategy)
+    strat_params = strat_cfg["params"]
+
+    order_contracts = int(strat_params.get("order_size_contracts", 1))
+    stop_loss_pct = float(strat_params.get("stop_loss_pct", 0.02))
+    take_profit_pct = float(strat_params.get("take_profit_pct", 0.03))
 
     effective_config = {
+        "strategy_name": args.strategy,
+        "strategy_params": strat_params,
         "asset": args.asset,
         "poll_interval_sec": args.poll_interval,
         "resolution": args.resolution,
         "lookback_bars": args.lookback,
-        "strategy_name": args.strategy,
-        "ma_short": args.short,
-        "ma_long": args.long,
-        "rsi_period": args.rsi_period,
-        "rsi_ema_period": args.rsi_ema_period,
-        "rsi_buy_threshold": args.rsi_buy_threshold,
-        "rsi_sell_threshold": args.rsi_sell_threshold,
-        "rsi_cooldown": args.rsi_cooldown,
-        "order_contracts": args.order_contracts,
+        "order_contracts": order_contracts,
         "risk_per_trade_pct": args.risk_per_trade_pct,
-        "stop_loss_pct": args.stop_loss_pct,
-        "take_profit_pct": args.take_profit_pct,
+        "stop_loss_pct": stop_loss_pct,
+        "take_profit_pct": take_profit_pct,
         "arm_live": arm,
         "delta_base_url": os.environ["DELTA_BASE_URL"],
     }
@@ -420,7 +350,7 @@ def main() -> None:
         print("Set DELTA_API_KEY and DELTA_API_SECRET in .env", file=sys.stderr)
         sys.exit(1)
 
-    if arm and (args.stop_loss_pct <= 0 or args.take_profit_pct <= 0):
+    if arm and (stop_loss_pct <= 0 or take_profit_pct <= 0):
         print(
             "When ARM_LIVE=1, both --stop-loss-pct and --take-profit-pct must be > 0.",
             file=sys.stderr,
@@ -434,22 +364,16 @@ def main() -> None:
 
     run_loop(
         arm_live=arm,
-        asset=effective_config["asset"],
-        poll_interval_sec=effective_config["poll_interval_sec"],
-        resolution=effective_config["resolution"],
-        lookback_bars=effective_config["lookback_bars"],
-        short_window=effective_config["ma_short"],
-        long_window=effective_config["ma_long"],
-        strategy_name=effective_config["strategy_name"],
-        rsi_period=effective_config["rsi_period"],
-        rsi_ema_period=effective_config["rsi_ema_period"],
-        rsi_buy_threshold=effective_config["rsi_buy_threshold"],
-        rsi_sell_threshold=effective_config["rsi_sell_threshold"],
-        rsi_cooldown=effective_config["rsi_cooldown"],
-        order_contracts=effective_config["order_contracts"],
-        stop_loss_pct=max(0.0, effective_config["stop_loss_pct"]),
-        take_profit_pct=max(0.0, effective_config["take_profit_pct"]),
-        risk_per_trade_pct=max(0.0, effective_config["risk_per_trade_pct"]),
+        asset=args.asset,
+        poll_interval_sec=args.poll_interval,
+        resolution=args.resolution,
+        lookback_bars=args.lookback,
+        strategy_name=args.strategy,
+        strategy_params=strat_params,
+        order_contracts=order_contracts,
+        stop_loss_pct=max(0.0, stop_loss_pct),
+        take_profit_pct=max(0.0, take_profit_pct),
+        risk_per_trade_pct=max(0.0, args.risk_per_trade_pct),
     )
 
 

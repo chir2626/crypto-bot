@@ -8,13 +8,18 @@ class RSIStrategy(Strategy):
 
     Logic:
     - Trend = EMA(50)
-    - In uptrend → BUY pullbacks (RSI <= 40)
-    - In downtrend → SELL pullbacks (RSI >= 60)
+    - In uptrend -> BUY pullbacks (RSI crosses below buy_threshold)
+    - In downtrend -> SELL pullbacks (RSI crosses above sell_threshold)
 
     Features:
     - Signal crossing (no spam)
     - Cooldown to prevent overtrading
     - State tracking
+
+    Note:
+    Trend is confirmed using the previous bar (price/EMA), not the same bar as
+    the RSI crossover. This avoids missing entries where the crossover bar itself
+    briefly pierces the EMA and would otherwise filter out valid pullbacks.
     """
 
     def __init__(
@@ -63,20 +68,22 @@ class RSIStrategy(Strategy):
         ema = closes.ewm(span=self.ema_period, adjust=False).mean()
         current_price = closes.iloc[-1]
         current_ema = ema.iloc[-1]
+        prev_price = closes.iloc[-2]
+        prev_ema = ema.iloc[-2]
 
         # ======================
         # SIGNAL LOGIC
         # ======================
 
-        # UPTREND → BUY pullback
-        if current_price > current_ema:
+        # UPTREND -> BUY pullback (use previous-bar trend confirmation)
+        if prev_price > prev_ema:
             if prev_rsi > self.buy_threshold and current_rsi <= self.buy_threshold:
                 self.last_signal = "BUY"
                 self.last_trade_index = index
                 return "BUY"
 
-        # DOWNTREND → SELL pullback
-        if current_price < current_ema:
+        # DOWNTREND -> SELL pullback (use previous-bar trend confirmation)
+        if prev_price < prev_ema:
             if prev_rsi < self.sell_threshold and current_rsi >= self.sell_threshold:
                 self.last_signal = "SELL"
                 self.last_trade_index = index

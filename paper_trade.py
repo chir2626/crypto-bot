@@ -20,7 +20,7 @@ from brokers.delta_exchange import (
     list_perpetual_products,
     resolve_perpetual_for_asset,
 )
-from config.settings import apply_env_defaults
+from config.settings import apply_env_defaults, load_strategy_config
 from delta_rest_client import DeltaRestClient
 from risk.risk_manager import RiskManager
 
@@ -125,16 +125,17 @@ def main() -> None:
         default=float(os.environ["RISK_PER_TRADE_PCT"]),
         help="Risk fraction of available balance per trade (used when --size=0).",
     )
+    _shared = load_strategy_config(os.environ["STRATEGY_NAME"])["params"]
     parser.add_argument(
         "--stop-loss-pct",
         type=float,
-        default=float(os.environ["STOP_LOSS_PCT"]),
+        default=float(_shared.get("stop_loss_pct", 0.02)),
         help="Attached stop-loss percentage (e.g. 0.02 = 2%%)",
     )
     parser.add_argument(
         "--take-profit-pct",
         type=float,
-        default=float(os.environ["TAKE_PROFIT_PCT"]),
+        default=float(_shared.get("take_profit_pct", 0.03)),
         help="Attached target percentage (e.g. 0.03 = 3%%)",
     )
     parser.add_argument(

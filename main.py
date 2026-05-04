@@ -4,7 +4,7 @@ from pprint import pformat
 
 from dotenv import load_dotenv
 
-from config.settings import apply_env_defaults
+from config.settings import apply_env_defaults, load_strategy_config
 from data.loader import load_csv
 from execution.simulator import Simulator
 from backtest.engine import BacktestEngine
@@ -22,41 +22,23 @@ def main():
         help="Path to historical CSV with columns: timestamp,open,high,low,close,volume",
     )
     parser.add_argument("--strategy", default=os.environ["STRATEGY_NAME"], help="ma or rsi")
-    parser.add_argument("--ma-short", type=int, default=int(os.environ["MA_SHORT"]))
-    parser.add_argument("--ma-long", type=int, default=int(os.environ["MA_LONG"]))
-    parser.add_argument("--rsi-period", type=int, default=int(os.environ["RSI_PERIOD"]))
-    parser.add_argument("--rsi-ema-period", type=int, default=int(os.environ["RSI_EMA_PERIOD"]))
-    parser.add_argument(
-        "--rsi-buy-threshold",
-        type=float,
-        default=float(os.environ["RSI_BUY_THRESHOLD"]),
-    )
-    parser.add_argument(
-        "--rsi-sell-threshold",
-        type=float,
-        default=float(os.environ["RSI_SELL_THRESHOLD"]),
-    )
-    parser.add_argument("--rsi-cooldown", type=int, default=int(os.environ["RSI_COOLDOWN"]))
     parser.add_argument(
         "--show-config",
         action="store_true",
-        help="Print effective config (env defaults + CLI overrides) before running",
+        help="Print effective config (strategies.json + env) before running",
     )
     args = parser.parse_args()
+
+    strat_cfg = load_strategy_config(args.strategy)
+    strat_params = strat_cfg["params"]
 
     effective_config = {
         "csv": args.csv,
         "strategy_name": args.strategy,
-        "ma_short": args.ma_short,
-        "ma_long": args.ma_long,
-        "rsi_period": args.rsi_period,
-        "rsi_ema_period": args.rsi_ema_period,
-        "rsi_buy_threshold": args.rsi_buy_threshold,
-        "rsi_sell_threshold": args.rsi_sell_threshold,
-        "rsi_cooldown": args.rsi_cooldown,
-        "order_contracts": int(os.environ["ORDER_SIZE_CONTRACTS"]),
-        "stop_loss_pct": float(os.environ["STOP_LOSS_PCT"]),
-        "take_profit_pct": float(os.environ["TAKE_PROFIT_PCT"]),
+        "strategy_params": strat_params,
+        "order_contracts": int(strat_params.get("order_size_contracts", 1)),
+        "stop_loss_pct": float(strat_params.get("stop_loss_pct", 0.02)),
+        "take_profit_pct": float(strat_params.get("take_profit_pct", 0.03)),
         "backtest_initial_balance": float(os.environ["BACKTEST_INITIAL_BALANCE"]),
         "backtest_taker_fee_rate": float(os.environ["BACKTEST_TAKER_FEE_RATE"]),
         "backtest_spread_bps": float(os.environ["BACKTEST_SPREAD_BPS"]),
@@ -73,17 +55,7 @@ def main():
     if not candles:
         raise RuntimeError(f"No candles loaded from {args.csv}")
 
-    strategy = build_strategy(
-        args.strategy,
-        ma_short=args.ma_short,
-        ma_long=args.ma_long,
-        rsi_period=args.rsi_period,
-        rsi_ema_period=args.rsi_ema_period,
-        rsi_buy_threshold=args.rsi_buy_threshold,
-        rsi_sell_threshold=args.rsi_sell_threshold,
-        rsi_cooldown=args.rsi_cooldown,
-    )
-    # Taker fee + spread/slippage model (see execution/simulator.py). TDS excluded by default — pass tds_rate=0.01 if modeling India 194S.
+    strategy = build_strategy(args.strategy, strat_params)
     simulator = Simulator(
         initial_balance=float(os.environ["BACKTEST_INITIAL_BALANCE"]),
         taker_fee_rate=float(os.environ["BACKTEST_TAKER_FEE_RATE"]),
@@ -93,7 +65,6 @@ def main():
         tds_apply=os.environ["BACKTEST_TDS_APPLY"],
         gst_on_trading_fees_rate=float(os.environ["BACKTEST_GST_ON_FEES_RATE"]),
     )
-    # Match live_runner: same edge-triggered logic; size matches ORDER_SIZE_CONTRACTS / --order-contracts.
     order_contracts = effective_config["order_contracts"]
     stop_loss_pct = effective_config["stop_loss_pct"]
     take_profit_pct = effective_config["take_profit_pct"]
@@ -114,7 +85,7 @@ def main():
 
     print("Backtest Summary")
     print("Input CSV:", args.csv)
-    print("Strategy:", args.strategy)
+    print("Strategy:", args.strategy, "|", strat_params)
     print("Period:", start_ts, "->", end_ts, "| Candles:", len(candles))
     print("Initial Capital:", getattr(result, "initial_balance", "N/A"))
     print("Final Balance:", result.balance)
