@@ -147,7 +147,14 @@ class BacktestEngine:
                             close_reason="signal_flip",
                         )
                     )
-                qty = float(max(1, self.order_contracts))
+                # Cap long entry size by available cash to avoid silent no-fills when
+                # ORDER_SIZE_CONTRACTS is larger than what backtest balance can afford.
+                est_unit_cost = mark * (1.0 + getattr(self.simulator, "taker_fee_rate", 0.0))
+                affordable = int(float(getattr(self.simulator, "balance", 0.0)) // max(est_unit_cost, 1e-12))
+                qty = float(max(0, min(int(max(1, self.order_contracts)), affordable)))
+                if qty <= 0:
+                    prev_signal = signal
+                    continue
                 if self.stop_loss_pct > 0:
                     risk_amt = abs(mark - (mark * (1.0 - self.stop_loss_pct))) * qty
                 else:
@@ -189,7 +196,13 @@ class BacktestEngine:
                             close_reason="signal_flip",
                         )
                     )
-                qty = float(max(1, self.order_contracts))
+                # Keep short entry size aligned with long affordability cap for parity.
+                est_unit_cost = mark * (1.0 + getattr(self.simulator, "taker_fee_rate", 0.0))
+                affordable = int(float(getattr(self.simulator, "balance", 0.0)) // max(est_unit_cost, 1e-12))
+                qty = float(max(0, min(int(max(1, self.order_contracts)), affordable)))
+                if qty <= 0:
+                    prev_signal = signal
+                    continue
                 if self.stop_loss_pct > 0:
                     risk_amt = abs((mark * (1.0 + self.stop_loss_pct)) - mark) * qty
                 else:

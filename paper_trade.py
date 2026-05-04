@@ -20,6 +20,7 @@ from brokers.delta_exchange import (
     list_perpetual_products,
     resolve_perpetual_for_asset,
 )
+from config.settings import apply_env_defaults
 from delta_rest_client import DeltaRestClient
 from risk.risk_manager import RiskManager
 
@@ -96,43 +97,44 @@ def print_auth_failure_help(base_url: str, response_text: str | None) -> None:
 
 def main() -> None:
     load_dotenv()
+    apply_env_defaults()
 
     parser = argparse.ArgumentParser(description="Paper trade on Delta Testnet (market order).")
     parser.add_argument(
         "asset",
         nargs="?",
         choices=("btc", "eth"),
-        default="btc",
+        default=os.environ["PAPER_ASSET"],
         help="Underlying perpetual to trade (default: btc)",
     )
     parser.add_argument(
         "--side",
         choices=("buy", "sell"),
-        default="buy",
+        default=os.environ["PAPER_SIDE"],
         help="Order side (default: buy)",
     )
     parser.add_argument(
         "--size",
         type=int,
-        default=0,
+        default=int(os.environ["PAPER_ORDER_SIZE"]),
         help="Manual size in contracts. 0 means auto risk-based sizing (default).",
     )
     parser.add_argument(
         "--risk-per-trade-pct",
         type=float,
-        default=float(os.environ.get("RISK_PER_TRADE_PCT", "0.01")),
+        default=float(os.environ["RISK_PER_TRADE_PCT"]),
         help="Risk fraction of available balance per trade (used when --size=0).",
     )
     parser.add_argument(
         "--stop-loss-pct",
         type=float,
-        default=float(os.environ.get("STOP_LOSS_PCT", "0.02")),
+        default=float(os.environ["STOP_LOSS_PCT"]),
         help="Attached stop-loss percentage (e.g. 0.02 = 2%%)",
     )
     parser.add_argument(
         "--take-profit-pct",
         type=float,
-        default=float(os.environ.get("TAKE_PROFIT_PCT", "0.03")),
+        default=float(os.environ["TAKE_PROFIT_PCT"]),
         help="Attached target percentage (e.g. 0.03 = 3%%)",
     )
     parser.add_argument(
@@ -158,9 +160,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    base_url = os.environ.get("DELTA_BASE_URL", DEFAULT_TESTNET_GLOBAL_URL).rstrip("/")
-    api_key = os.environ.get("DELTA_API_KEY", "").strip()
-    api_secret = os.environ.get("DELTA_API_SECRET", "").strip()
+    base_url = os.environ["DELTA_BASE_URL"].rstrip("/")
+    api_key = os.environ["DELTA_API_KEY"].strip()
+    api_secret = os.environ["DELTA_API_SECRET"].strip()
 
     public = DeltaRestClient(base_url)
 
