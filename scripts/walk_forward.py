@@ -35,6 +35,7 @@ def run_once(candles, strategy_name: str, params: dict) -> dict:
         spread_bps=float(os.environ["BACKTEST_SPREAD_BPS"]),
         slippage_bps=float(os.environ["BACKTEST_SLIPPAGE_BPS"]),
         gst_on_trading_fees_rate=float(os.environ["BACKTEST_GST_ON_FEES_RATE"]),
+        contract_value=float(os.environ.get("BACKTEST_CONTRACT_VALUE", "0.001")),
     )
     eng = BacktestEngine(
         strat,
@@ -42,6 +43,8 @@ def run_once(candles, strategy_name: str, params: dict) -> dict:
         order_contracts=int(params.get("order_size_contracts", 1)),
         stop_loss_pct=float(params.get("stop_loss_pct", 0.02)),
         take_profit_pct=float(params.get("take_profit_pct", 0.03)),
+        risk_per_trade_pct=float(os.environ["RISK_PER_TRADE_PCT"]),
+        contract_value=float(os.environ.get("BACKTEST_CONTRACT_VALUE", "0.001")),
     )
     res = eng.run(candles)
     equity = float(calculate_pnl(res, candles[-1].close))

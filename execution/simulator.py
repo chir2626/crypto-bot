@@ -33,6 +33,7 @@ class Simulator:
         tds_apply: str = "each_leg",
         gst_on_trading_fees_rate: float = 0.0,
         allow_short: bool = True,
+        contract_value: float = 1.0,
     ):
         """
         Args:
@@ -42,9 +43,11 @@ class Simulator:
             tds_rate: India VDA TDS rate (e.g. 0.01 for 1%); use 0 to disable.
             tds_apply: ``each_leg`` | ``sell_only`` — where to apply TDS notional drag.
             gst_on_trading_fees_rate: e.g. 0.18 for 18% GST on the trading fee line item.
+            contract_value: Value of 1 contract in base asset units (e.g. 0.001 BTC per contract).
         """
         self.balance = float(initial_balance)
         self.initial_balance = float(initial_balance)
+        self.contract_value = max(1e-12, float(contract_value))
         self.position = 0.0
         self.trades: list = []
         self.executions: list[dict] = []
@@ -97,17 +100,16 @@ class Simulator:
 
         if side == "BUY":
             fill = self._effective_fill_price(mid, "BUY")
-            notional = fill * qty
+            notional = fill * qty * self.contract_value
             trading_fee = notional * self.taker_fee_rate
             gst_on_fee = trading_fee * self.gst_on_trading_fees_rate
             tds = notional * self.tds_rate if self._should_apply_tds("BUY") else 0.0
             total = notional + trading_fee + gst_on_fee + tds
 
             if self.balance >= total:
-                # Realized PnL if covering short.
                 if self.position < 0:
                     close_qty = min(qty, abs(self.position))
-                    realized_delta += (self.avg_entry_price - fill) * close_qty
+                    realized_delta += (self.avg_entry_price - fill) * close_qty * self.contract_value
 
                 self.balance -= total
                 self.position += qty
@@ -134,8 +136,8 @@ class Simulator:
                         "fill": fill,
                         "cash_delta": self.balance - bal_before,
                         "position_after": self.position,
-                        "equity_after": self.balance + (self.position * mid),
-                        "notional_exposure_after": abs(self.position * mid),
+                        "equity_after": self.balance + (self.position * mid * self.contract_value),
+                        "notional_exposure_after": abs(self.position * mid * self.contract_value),
                         "realized_pnl_delta": realized_delta,
                     }
                 )
@@ -144,16 +146,15 @@ class Simulator:
             if not self.allow_short and self.position + 1e-12 < qty:
                 return
             fill = self._effective_fill_price(mid, "SELL")
-            notional = fill * qty
+            notional = fill * qty * self.contract_value
             trading_fee = notional * self.taker_fee_rate
             gst_on_fee = trading_fee * self.gst_on_trading_fees_rate
             tds = notional * self.tds_rate if self._should_apply_tds("SELL") else 0.0
             proceeds = notional - trading_fee - gst_on_fee - tds
 
-            # Realized PnL if reducing long.
             if self.position > 0:
                 close_qty = min(qty, self.position)
-                realized_delta += (fill - self.avg_entry_price) * close_qty
+                realized_delta += (fill - self.avg_entry_price) * close_qty * self.contract_value
 
             self.balance += proceeds
             self.position -= qty
@@ -179,8 +180,8 @@ class Simulator:
                     "fill": fill,
                     "cash_delta": self.balance - bal_before,
                     "position_after": self.position,
-                    "equity_after": self.balance + (self.position * mid),
-                    "notional_exposure_after": abs(self.position * mid),
+                    "equity_after": self.balance + (self.position * mid * self.contract_value),
+                    "notional_exposure_after": abs(self.position * mid * self.contract_value),
                     "realized_pnl_delta": realized_delta,
                 }
             )

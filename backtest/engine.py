@@ -1,4 +1,5 @@
 from execution.order import Order
+from risk.risk_manager import RiskManager
 
 
 class BacktestEngine:
@@ -6,11 +7,11 @@ class BacktestEngine:
     Walk-forward backtest aligned with ``live_runner`` trade logic:
 
     - Act only when the strategy signal **changes** to ``BUY`` or ``SELL`` (edge-triggered).
-    - **BUY edge**: close full short (if any), then open long with ``order_contracts``.
-    - **SELL edge**: close full long (if any), then open short with ``order_contracts``.
-    - **Stop-loss**: close full long/short based on entry and ``stop_loss_pct``.
-
-    This keeps backtest PnL comparable to paper/live runs using the same strategy and size.
+    - **BUY edge**: close full short (if any), then open long.
+    - **SELL edge**: close full long (if any), then open short.
+    - **Stop-loss / Take-profit**: close position based on entry and pct thresholds.
+    - **Position sizing**: risk-based via ``RiskManager`` (same as live_runner),
+      capped by ``order_contracts`` and available balance.
     """
 
     def __init__(
@@ -21,12 +22,16 @@ class BacktestEngine:
         order_contracts: int = 1,
         stop_loss_pct: float = 0.0,
         take_profit_pct: float = 0.0,
+        risk_per_trade_pct: float = 0.01,
+        contract_value: float = 1.0,
     ):
         self.strategy = strategy
         self.simulator = simulator
         self.order_contracts = max(1, int(order_contracts))
         self.stop_loss_pct = max(0.0, float(stop_loss_pct))
         self.take_profit_pct = max(0.0, float(take_profit_pct))
+        self.contract_value = max(1e-12, float(contract_value))
+        self.risk_mgr = RiskManager(max_position_size=max(0.0, float(risk_per_trade_pct)))
 
     def run(self, candles):
         prev_signal = None
@@ -44,7 +49,7 @@ class BacktestEngine:
             held_now = float(self.simulator.position)
             if self.stop_loss_pct > 0 and entry_price is not None:
                 if held_now > 0 and mark <= entry_price * (1.0 - self.stop_loss_pct):
-                    risk_amt = abs(entry_price - mark) * held_now
+                    risk_amt = abs(entry_price - mark) * held_now * self.contract_value
                     self.simulator.execute(
                         Order(
                             "SELL",
@@ -65,7 +70,7 @@ class BacktestEngine:
                     current_trade_id = None
                     continue
                 if held_now < 0 and mark >= entry_price * (1.0 + self.stop_loss_pct):
-                    risk_amt = abs(entry_price - mark) * abs(held_now)
+                    risk_amt = abs(entry_price - mark) * abs(held_now) * self.contract_value
                     self.simulator.execute(
                         Order(
                             "BUY",
@@ -87,7 +92,7 @@ class BacktestEngine:
                     continue
             if self.take_profit_pct > 0 and entry_price is not None:
                 if held_now > 0 and mark >= entry_price * (1.0 + self.take_profit_pct):
-                    risk_amt = abs(entry_price - mark) * held_now
+                    risk_amt = abs(entry_price - mark) * held_now * self.contract_value
                     self.simulator.execute(
                         Order(
                             "SELL",
@@ -108,7 +113,7 @@ class BacktestEngine:
                     current_trade_id = None
                     continue
                 if held_now < 0 and mark <= entry_price * (1.0 - self.take_profit_pct):
-                    risk_amt = abs(entry_price - mark) * abs(held_now)
+                    risk_amt = abs(entry_price - mark) * abs(held_now) * self.contract_value
                     self.simulator.execute(
                         Order(
                             "BUY",
@@ -147,20 +152,23 @@ class BacktestEngine:
                             close_reason="signal_flip",
                         )
                     )
-                # Cap long entry size by available cash to avoid silent no-fills when
-                # ORDER_SIZE_CONTRACTS is larger than what backtest balance can afford.
-                est_unit_cost = mark * (1.0 + getattr(self.simulator, "taker_fee_rate", 0.0))
-                affordable = int(float(getattr(self.simulator, "balance", 0.0)) // max(est_unit_cost, 1e-12))
-                qty = float(max(0, min(int(max(1, self.order_contracts)), affordable)))
+                cur_stop = mark * (1.0 - self.stop_loss_pct) if self.stop_loss_pct > 0 else None
+                cur_tp = mark * (1.0 + self.take_profit_pct) if self.take_profit_pct > 0 else None
+                balance = float(getattr(self.simulator, "balance", 0.0))
+                stop_for_sizing = cur_stop if cur_stop is not None else mark * 0.99
+                adaptive = self.risk_mgr.get_contract_size_by_risk(
+                    balance=balance,
+                    entry_price=mark,
+                    stop_price=stop_for_sizing,
+                    contract_value=self.contract_value,
+                )
+                cost_per_contract = mark * self.contract_value * (1.0 + getattr(self.simulator, "taker_fee_rate", 0.0))
+                affordable = int(balance // max(cost_per_contract, 1e-12))
+                qty = float(max(0, min(self.order_contracts, int(adaptive), affordable)))
                 if qty <= 0:
                     prev_signal = signal
                     continue
-                if self.stop_loss_pct > 0:
-                    risk_amt = abs(mark - (mark * (1.0 - self.stop_loss_pct))) * qty
-                else:
-                    risk_amt = 0.0
-                cur_stop = mark * (1.0 - self.stop_loss_pct) if self.stop_loss_pct > 0 else None
-                cur_tp = mark * (1.0 + self.take_profit_pct) if self.take_profit_pct > 0 else None
+                risk_amt = abs(mark - stop_for_sizing) * qty * self.contract_value
                 current_trade_id = next_trade_id
                 next_trade_id += 1
                 self.simulator.execute(
@@ -196,19 +204,23 @@ class BacktestEngine:
                             close_reason="signal_flip",
                         )
                     )
-                # Keep short entry size aligned with long affordability cap for parity.
-                est_unit_cost = mark * (1.0 + getattr(self.simulator, "taker_fee_rate", 0.0))
-                affordable = int(float(getattr(self.simulator, "balance", 0.0)) // max(est_unit_cost, 1e-12))
-                qty = float(max(0, min(int(max(1, self.order_contracts)), affordable)))
+                cur_stop = mark * (1.0 + self.stop_loss_pct) if self.stop_loss_pct > 0 else None
+                cur_tp = mark * (1.0 - self.take_profit_pct) if self.take_profit_pct > 0 else None
+                balance = float(getattr(self.simulator, "balance", 0.0))
+                stop_for_sizing = cur_stop if cur_stop is not None else mark * 1.01
+                adaptive = self.risk_mgr.get_contract_size_by_risk(
+                    balance=balance,
+                    entry_price=mark,
+                    stop_price=stop_for_sizing,
+                    contract_value=self.contract_value,
+                )
+                cost_per_contract = mark * self.contract_value * (1.0 + getattr(self.simulator, "taker_fee_rate", 0.0))
+                affordable = int(balance // max(cost_per_contract, 1e-12))
+                qty = float(max(0, min(self.order_contracts, int(adaptive), affordable)))
                 if qty <= 0:
                     prev_signal = signal
                     continue
-                if self.stop_loss_pct > 0:
-                    risk_amt = abs((mark * (1.0 + self.stop_loss_pct)) - mark) * qty
-                else:
-                    risk_amt = 0.0
-                cur_stop = mark * (1.0 + self.stop_loss_pct) if self.stop_loss_pct > 0 else None
-                cur_tp = mark * (1.0 - self.take_profit_pct) if self.take_profit_pct > 0 else None
+                risk_amt = abs(mark - stop_for_sizing) * qty * self.contract_value
                 current_trade_id = next_trade_id
                 next_trade_id += 1
                 self.simulator.execute(

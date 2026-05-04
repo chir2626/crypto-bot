@@ -37,6 +37,7 @@ ENV_DEFAULTS: dict[str, str] = {
     "BACKTEST_GST_ON_FEES_RATE": "0.0",
     "BACKTEST_TDS_RATE": "0.0",
     "BACKTEST_TDS_APPLY": "each_leg",
+    "BACKTEST_CONTRACT_VALUE": "0.001",
     # Risk sizing (adaptive)
     "RISK_PER_TRADE_PCT": "0.01",
     # Strategy (which one to use; params come from config/strategies.json)
