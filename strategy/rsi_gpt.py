@@ -19,25 +19,15 @@ class RSIPullbackPro(Strategy):
         ema_period=50,
         buy_threshold=30,
         sell_threshold=70,
-        take_profit_pct=0.03,
-        stop_loss_pct=0.01,  # 1%
         cooldown=3
     ):
         self.rsi_period = rsi_period
         self.ema_period = ema_period
         self.buy_threshold = buy_threshold
         self.sell_threshold = sell_threshold
-        self.rr = take_profit_pct / stop_loss_pct
-        self.sl_pct = stop_loss_pct
         self.cooldown = cooldown
 
         self.last_trade_index = -cooldown
-
-        # Track active trade
-        self.position = None  # "LONG" / "SHORT"
-        self.entry_price = None
-        self.stop_loss = None
-        self.take_profit = None
 
     def _calculate_rsi(self, closes):
         delta = closes.diff()
@@ -58,16 +48,13 @@ class RSIPullbackPro(Strategy):
         if index < max(self.rsi_period, self.ema_period) + 2:
             return "HOLD"
 
-        # Cooldown
         if index - self.last_trade_index < self.cooldown:
             return "HOLD"
 
         closes = pd.Series([c.close for c in candles[: index + 1]])
         opens = pd.Series([c.open for c in candles[: index + 1]])
 
-        # === Indicators ===
         rsi = self._calculate_rsi(closes)
-        ema = self._calculate_ema(closes)
 
         current_price = closes.iloc[-1]
         prev_price = closes.iloc[-2]
@@ -75,57 +62,22 @@ class RSIPullbackPro(Strategy):
         current_rsi = rsi.iloc[-1]
         prev_rsi = rsi.iloc[-2]
 
-        # ======================
-        # EXIT LOGIC
-        # ======================
-        if self.position == "LONG":
-            if current_price <= self.stop_loss or current_price >= self.take_profit:
-                self.position = None
-                return "SELL"
-
-        if self.position == "SHORT":
-            if current_price >= self.stop_loss or current_price <= self.take_profit:
-                self.position = None
-                return "BUY"
-
-        # ======================
-        # TREND (simulate 15m using smoothing)
-        # ======================
-        trend_ema = closes.rolling(3).mean()  # approx higher timeframe smoothing
+        trend_ema = closes.rolling(3).mean()
 
         is_uptrend = prev_price > trend_ema.iloc[-2]
         is_downtrend = prev_price < trend_ema.iloc[-2]
 
-        # ======================
-        # ENTRY LOGIC
-        # ======================
-
-        # --- LONG SETUP ---
-        if self.position is None and is_uptrend:
-            # RSI pullback + confirmation
+        # BUY: uptrend + RSI bouncing off oversold + bullish confirmation candle
+        if is_uptrend:
             if prev_rsi < self.buy_threshold and current_rsi > prev_rsi:
-                # Confirmation: bullish candle
                 if current_price > opens.iloc[-1]:
-
-                    self.position = "LONG"
-                    self.entry_price = current_price
-                    self.stop_loss = current_price * (1 - self.sl_pct)
-                    self.take_profit = current_price * (1 + self.sl_pct * self.rr)
-
                     self.last_trade_index = index
                     return "BUY"
 
-        # --- SHORT SETUP ---
-        if self.position is None and is_downtrend:
+        # SELL: downtrend + RSI dropping from overbought + bearish confirmation candle
+        if is_downtrend:
             if prev_rsi > self.sell_threshold and current_rsi < prev_rsi:
-                # Confirmation: bearish candle
                 if current_price < opens.iloc[-1]:
-
-                    self.position = "SHORT"
-                    self.entry_price = current_price
-                    self.stop_loss = current_price * (1 + self.sl_pct)
-                    self.take_profit = current_price * (1 - self.sl_pct * self.rr)
-
                     self.last_trade_index = index
                     return "SELL"
 

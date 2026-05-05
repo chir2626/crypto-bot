@@ -29,8 +29,6 @@ def build_strategy(strategy_name: str, params: dict):
             ema_period=int(params.get("rsi_ema_period", 50)),
             buy_threshold=float(params.get("rsi_buy_threshold", 30)),
             sell_threshold=float(params.get("rsi_sell_threshold", 70)),
-            stop_loss_pct=float(params.get("stop_loss_pct", 0.01)),
-            take_profit_pct=float(params.get("take_profit_pct", 0.03)),
             cooldown=int(params.get("rsi_cooldown", 3)),
         )
     raise ValueError(f"Unsupported strategy_name={strategy_name!r}. Use 'ma', 'rsi', or 'rsi_gpt'.")

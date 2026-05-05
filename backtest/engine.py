@@ -152,6 +152,9 @@ class BacktestEngine:
                             close_reason="signal_flip",
                         )
                     )
+                if float(self.simulator.position) > 0:
+                    prev_signal = signal
+                    continue
                 cur_stop = mark * (1.0 - self.stop_loss_pct) if self.stop_loss_pct > 0 else None
                 cur_tp = mark * (1.0 + self.take_profit_pct) if self.take_profit_pct > 0 else None
                 balance = float(getattr(self.simulator, "balance", 0.0))
@@ -204,6 +207,9 @@ class BacktestEngine:
                             close_reason="signal_flip",
                         )
                     )
+                if float(self.simulator.position) < 0:
+                    prev_signal = signal
+                    continue
                 cur_stop = mark * (1.0 + self.stop_loss_pct) if self.stop_loss_pct > 0 else None
                 cur_tp = mark * (1.0 - self.take_profit_pct) if self.take_profit_pct > 0 else None
                 balance = float(getattr(self.simulator, "balance", 0.0))
