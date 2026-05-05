@@ -35,43 +35,52 @@ class RiskManager:
         return risk_amount / loss_per_contract
 
     def evaluate_trade(
-    self,
-    *,
-    signal,
-    current_position,
-    balance,
-    price,
-    stop_loss_pct,
-    rr=2.0
-    ):
-        if signal == "HOLD":
+        self,
+        *,
+        signal: str,
+        has_position: bool,
+        balance: float,
+        price: float,
+        stop_loss_pct: float,
+        take_profit_pct: float,
+        contract_value: float = 1.0,
+        max_contracts: int = 1,
+    ) -> dict:
+        """
+        All-in-one trade decision: checks signal, position guard, sizing, SL/TP.
+
+        Returns dict with 'approved' bool and, if approved: side, size, sl, tp.
+        """
+        if signal == "HOLD" or has_position:
             return {"approved": False}
 
-        # ❗ KEY FIX: prevent overtrading
-        if current_position and current_position.is_open:
+        if stop_loss_pct <= 0:
             return {"approved": False}
 
-        risk_amount = balance * self.max_position_size
         stop_distance = price * stop_loss_pct
-
-        if stop_distance <= 0:
-            return {"approved": False}
-
-        size = risk_amount / stop_distance
-
         if signal == "BUY":
             sl = price - stop_distance
-            tp = price + stop_distance * rr
+            tp = price + price * take_profit_pct if take_profit_pct > 0 else None
             side = "LONG"
         else:
             sl = price + stop_distance
-            tp = price - stop_distance * rr
+            tp = price - price * take_profit_pct if take_profit_pct > 0 else None
             side = "SHORT"
+
+        qty = self.get_contract_size_by_risk(
+            balance=balance,
+            entry_price=price,
+            stop_price=sl,
+            contract_value=contract_value,
+        )
+        qty = min(int(qty), max_contracts)
+        if qty <= 0:
+            return {"approved": False}
 
         return {
             "approved": True,
             "side": side,
-            "size": size,
+            "size": float(qty),
             "sl": sl,
-            "tp": tp
+            "tp": tp,
         }

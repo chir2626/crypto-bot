@@ -28,10 +28,10 @@
   "rsi_gpt": {
     "params": {
       "rsi_period": 14,
-      "rsi_ema_period": 20,
-      "rsi_buy_threshold": 42,
-      "rsi_sell_threshold": 58,
-      "rsi_cooldown": 0
+      "rsi_ema_period": 50,
+      "rsi_buy_threshold": 40,
+      "rsi_sell_threshold": 60,
+      "rsi_cooldown": 3
     },
     "grid": {
       "rsi_period": [10, 14, 18],
@@ -41,10 +41,40 @@
       "rsi_cooldown": [0, 1, 2, 3]
     }
   },
+  "rsi_mtf": {
+    "params": {
+      "rsi_period": 14,
+      "rsi_ema_period": 50,
+      "rsi_buy_threshold": 40,
+      "rsi_sell_threshold": 60
+    },
+    "grid": {
+      "rsi_period": [10, 14, 18],
+      "rsi_ema_period": [20, 30, 50],
+      "rsi_buy_threshold": [35, 40, 45],
+      "rsi_sell_threshold": [55, 60, 65]
+    }
+  },
+  "rsi_mtf_pro": {
+    "params": {
+      "rsi_period": 14,
+      "rsi_ema_period": 50,
+      "rsi_buy_threshold": 40,
+      "rsi_sell_threshold": 60,
+      "min_volatility": 0.002
+    },
+    "grid": {
+      "rsi_period": [10, 14, 18],
+      "rsi_ema_period": [20, 30, 50],
+      "rsi_buy_threshold": [35, 40, 45],
+      "rsi_sell_threshold": [55, 60, 65],
+      "min_volatility": [0.001, 0.002, 0.003]
+    }
+  },
   "shared": {
     "params": {
-      "stop_loss_pct": 0.01,
-      "take_profit_pct": 0.02,
+      "stop_loss_pct": 0.02,
+      "take_profit_pct": 0.04,
       "order_size_contracts": 1000
     },
     "grid": {
